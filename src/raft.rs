@@ -1906,13 +1906,16 @@ impl<T: Storage> Raft<T> {
                     .term(m.reject_hint)
                     .is_ok_and(|t| t == m.log_term)
             {
-                let updated = self
-                    .prs
-                    .get_mut(m.from)
-                    .unwrap()
-                    .maybe_update(m.reject_hint);
-                if updated && self.maybe_commit() && self.should_bcast_commit() {
-                    self.bcast_append();
+                let pr = self.prs.get_mut(m.from).unwrap();
+                if pr.maybe_update(m.reject_hint) {
+                    // Later responses with the same index are ignored, so do their work here.
+                    if pr.state == ProgressState::Replicate {
+                        pr.ins.free_to(m.reject_hint);
+                    }
+                    if self.maybe_commit() && self.should_bcast_commit() {
+                        self.bcast_append();
+                    }
+                    self.maybe_finish_leader_transfer(m.from);
                 }
             }
             return;
@@ -1955,17 +1958,22 @@ impl<T: Storage> Raft<T> {
         // can (without sending empty messages for the commit index)
         self.send_append_aggressively(m.from);
 
-        // Transfer leadership is in progress.
-        if Some(m.from) == self.r.lead_transferee {
+        self.maybe_finish_leader_transfer(m.from);
+    }
+
+    /// Lets `from` start an election if it is the target of a leadership transfer and its log has
+    /// caught up. Must be called whenever a response advances the `matched` of `from`.
+    fn maybe_finish_leader_transfer(&mut self, from: u64) {
+        if Some(from) == self.r.lead_transferee {
             let last_index = self.r.raft_log.last_index();
-            let pr = self.prs.get_mut(m.from).unwrap();
+            let pr = self.prs.get(from).unwrap();
             if pr.matched == last_index {
                 info!(
                     self.logger,
                     "sent MsgTimeoutNow to {from} after received MsgAppResp",
-                    from = m.from;
+                    from = from;
                 );
-                self.send_timeout_now(m.from);
+                self.send_timeout_now(from);
             }
         }
     }
