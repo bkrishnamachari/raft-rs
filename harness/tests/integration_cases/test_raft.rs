@@ -5669,6 +5669,123 @@ fn test_request_snapshot_leader_change() {
     assert_eq!(nt.peers[&3].raft_log.committed, 17);
 }
 
+// Test that the leader does not count an entry that a delayed snapshot has made the requesting peer
+// discard. The peer must ignore a snapshot older than its request for this to hold.
+#[test]
+fn test_request_snapshot_at_uncommitted_index_with_stale_snapshot() {
+    let (mut nt, _) = prepare_request_snapshot();
+    nt.isolate(3);
+
+    // Peer 2 requests a snapshot, which is delayed in the network.
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    let req_snap = nt.peers.get_mut(&2).unwrap().msgs.pop().unwrap();
+    nt.peers.get_mut(&1).unwrap().step(req_snap).unwrap();
+    let stale_snap = nt.peers.get_mut(&1).unwrap().msgs.pop().unwrap();
+    assert_eq!(stale_snap.get_msg_type(), MessageType::MsgSnapshot);
+    assert_eq!(stale_snap.get_snapshot().get_metadata().index, 15);
+
+    // Peer 2 restarts and forgets the request, and the leader learns that the snapshot failed.
+    nt.peers.get_mut(&2).unwrap().pending_request_snapshot = INVALID_INDEX;
+    let mut report_fail = new_message(2, 1, MessageType::MsgSnapStatus, 0);
+    report_fail.reject = true;
+    nt.send(vec![report_fail]);
+    nt.send(vec![new_message(
+        2,
+        1,
+        MessageType::MsgHeartbeatResponse,
+        0,
+    )]);
+
+    // Only peer 2 receives a new entry, and its acknowledgement is lost.
+    nt.ignore(MessageType::MsgAppendResponse);
+    nt.send(vec![new_message(1, 1, MessageType::MsgPropose, 1)]);
+    nt.recover();
+    nt.isolate(3);
+    assert_eq!(nt.peers[&1].raft_log.committed, 15);
+    assert_eq!(nt.peers[&2].raft_log.last_index(), 16);
+    assert_eq!(nt.peers[&3].raft_log.last_index(), 15);
+
+    // Peer 2 requests again. The old snapshot overtakes this request.
+    nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+    let req_snap = nt.peers.get_mut(&2).unwrap().msgs.pop().unwrap();
+    assert_eq!(req_snap.request_snapshot, 16);
+    nt.peers.get_mut(&2).unwrap().step(stale_snap).unwrap();
+    nt.peers.get_mut(&2).unwrap().read_messages();
+    nt.peers[&1].store().wl().trigger_snap_unavailable();
+    nt.peers.get_mut(&1).unwrap().step(req_snap).unwrap();
+
+    // The leader commits the entry with peer 2, so peer 2 must still have it.
+    assert_eq!(nt.peers[&1].raft_log.committed, 16);
+    assert_eq!(nt.peers[&2].raft_log.last_index(), 16);
+    nt.send(vec![new_message(1, 1, MessageType::MsgBeat, 0)]);
+    assert_eq!(nt.peers[&2].raft_log.committed, 16);
+}
+
+// Test if a leadership transfer finishes when the transferee has requested a snapshot and the leader
+// learns from the request that the transferee has caught up.
+#[test]
+fn test_request_snapshot_by_transferee() {
+    for snap_unavailable in [false, true] {
+        let (mut nt, _) = prepare_request_snapshot();
+        append_without_response(&mut nt);
+
+        // The transfer has to wait, because the leader does not know that peer 2 has caught up.
+        nt.isolate(2);
+        nt.send(vec![new_message(2, 1, MessageType::MsgTransferLeader, 0)]);
+        nt.recover();
+        assert_eq!(nt.peers[&1].lead_transferee, Some(2));
+
+        nt.peers.get_mut(&2).unwrap().request_snapshot().unwrap();
+        if snap_unavailable {
+            nt.peers[&1].store().wl().trigger_snap_unavailable();
+        }
+        let msgs = nt.peers.get_mut(&2).unwrap().read_messages();
+        nt.send(msgs);
+        assert_eq!(nt.peers[&2].state, StateRole::Leader);
+        assert_eq!(nt.peers[&1].state, StateRole::Follower);
+        assert_eq!(nt.peers[&2].raft_log.committed, 17);
+    }
+}
+
+// Test that a request which overtakes the acknowledgement of the same entries does not leave them in
+// the inflight window.
+#[test]
+fn test_request_snapshot_before_append_response() {
+    let (mut nt, _) = prepare_request_snapshot();
+    nt.peers.get_mut(&1).unwrap().adjust_max_inflight_msgs(2, 1);
+    nt.isolate(3);
+
+    let leader = nt.peers.get_mut(&1).unwrap();
+    leader
+        .step(new_message(1, 1, MessageType::MsgPropose, 1))
+        .unwrap();
+    leader.persist();
+    let mut msgs = leader.read_messages();
+    msgs.retain(|m| m.to == 2);
+    assert!(leader.prs().get(2).unwrap().is_paused());
+
+    let follower = nt.peers.get_mut(&2).unwrap();
+    for m in msgs {
+        follower.step(m).unwrap();
+    }
+    follower.persist();
+    let acks = follower.read_messages();
+    // Let matched be greater than the committed.
+    follower.raft_log.committed -= 1;
+    follower.request_snapshot().unwrap();
+    let req_snap = follower.msgs.pop().unwrap();
+
+    let leader = nt.peers.get_mut(&1).unwrap();
+    leader.step(req_snap).unwrap();
+    for m in acks {
+        leader.step(m).unwrap();
+    }
+    let pr = leader.prs().get(2).unwrap();
+    assert_eq!(pr.state, ProgressState::Replicate);
+    assert_eq!(pr.matched, 16);
+    assert!(!pr.is_paused());
+}
+
 /// Tests group commit.
 ///
 /// 1. Logs should be replicated to at least different groups before committed;
